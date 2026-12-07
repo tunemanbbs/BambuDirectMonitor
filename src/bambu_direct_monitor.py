@@ -1,9 +1,11 @@
 import ftplib
 import io
 import json
+import os
 import queue
 import ssl
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -88,17 +90,59 @@ def config_path():
     return app_dir() / "BambuDirectMonitor-config.json"
 
 
+def config_ready(cfg):
+    if cfg is None:
+        return False
+    fields = ("printer_ip", "serial", "access_code") if cfg.get("mode") == "lan" else (
+        "serial", "cloud_user_id", "cloud_token"
+    )
+    return all(isinstance(cfg.get(key), str) and cfg[key].strip() for key in fields)
+
+
+def read_config_file(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_config_file(path, cfg):
+    data = json.dumps(cfg, indent=2)
+    stream = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=f"{path.name}.", suffix=".tmp", delete=False
+    )
+    staged = Path(stream.name)
+    try:
+        with stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def load_config():
-    cfg = dict(DEFAULT_CONFIG)
     path = config_path()
-    if path.exists():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                cfg.update(data)
-        except Exception:
-            pass
-    if cfg.get("window_width", 260) >= 330 and cfg.get("window_height", 260) >= 330:
+    backup_path = path.with_suffix(".json.bak")
+    data = read_config_file(path)
+    backup = read_config_file(backup_path)
+    try:
+        if not config_ready(data) and config_ready(backup):
+            data = backup
+            write_config_file(path, data)
+        elif config_ready(data) and not config_ready(backup):
+            write_config_file(backup_path, data)
+    except OSError:
+        # The readable copy can still be used if the share rejects a repair.
+        pass
+
+    cfg = dict(DEFAULT_CONFIG)
+    cfg.update(data or {})
+    cfg["window_width"] = as_int(cfg.get("window_width"), 260)
+    cfg["window_height"] = as_int(cfg.get("window_height"), 260)
+    if cfg["window_width"] >= 330 and cfg["window_height"] >= 330:
         cfg["window_width"] = 260
         cfg["window_height"] = 260
     cfg["frameless"] = bool(cfg.get("frameless", False))
@@ -107,7 +151,13 @@ def load_config():
 
 
 def save_config(cfg):
-    config_path().write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    path = config_path()
+    backup_path = path.with_suffix(".json.bak")
+    if config_ready(cfg):
+        write_config_file(backup_path, cfg)
+    elif config_ready(read_config_file(path)) or config_ready(read_config_file(backup_path)):
+        return
+    write_config_file(path, cfg)
 
 
 def as_text(value, default="--"):
@@ -986,7 +1036,7 @@ class MonitorApp:
         self.root.attributes("-topmost", bool(self.cfg.get("always_on_top", True)))
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
-        if not self.config_ready():
+        if not config_ready(self.cfg):
             self.root.after(200, self.open_settings)
         else:
             self.start_connection()
@@ -1017,12 +1067,6 @@ class MonitorApp:
         self.menu.add_command(label="Toggle Always On Top", command=self.toggle_topmost)
         self.menu.add_command(label="Exit", command=self.close)
         self.draw_face()
-
-    def config_ready(self):
-        mode = self.cfg.get("mode", "cloud")
-        if mode == "lan":
-            return bool(self.cfg.get("printer_ip") and self.cfg.get("serial") and self.cfg.get("access_code"))
-        return bool(self.cfg.get("serial") and self.cfg.get("cloud_user_id") and self.cfg.get("cloud_token"))
 
     def start_drag(self, event):
         self.drag_origin = (event.x_root, event.y_root, self.root.winfo_x(), self.root.winfo_y())
@@ -1355,8 +1399,11 @@ class MonitorApp:
         self.display["total_hours"] = format_total_hours(self.cfg.get("total_print_seconds", 0))
 
         if persist and now - self.print_timer_last_save >= PRINT_TIMER_SAVE_SECONDS:
-            save_config(self.cfg)
             self.print_timer_last_save = now
+            try:
+                save_config(self.cfg)
+            except OSError as exc:
+                self.events.put(("log", f"Config save failed: {exc}"))
 
     def add_print_seconds(self, seconds):
         seconds = max(0.0, as_float(seconds, 0.0))

@@ -49,7 +49,9 @@ The resulting access token is saved locally in:
 BambuDirectMonitor-config.json
 ```
 
-Do not commit or share that config file.
+The app keeps one backup beside it, `BambuDirectMonitor-config.json.bak`, and
+recovers from it when the main file is missing, unreadable, or lacks the printer
+connection settings. Keep both files private because they contain credentials.
 
 The app also stores its local total print-hours counter in that config file so
 the counter survives closing or restarting the app. When the app reconnects to a

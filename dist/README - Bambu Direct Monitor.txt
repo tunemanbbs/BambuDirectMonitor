@@ -20,6 +20,9 @@ LAN mode is still available if you ever enable printer LAN mode. It requires:
 
 Settings are saved beside the exe:
   BambuDirectMonitor-config.json
+The app keeps one backup, BambuDirectMonitor-config.json.bak, beside the config
+and uses it to recover if the main config is missing or unusable. Both files
+contain private settings.
 
 The monitor stays always on top by default.
 It also shows AMS humidity when the printer/cloud MQTT payload includes it:

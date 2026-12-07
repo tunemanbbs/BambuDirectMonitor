@@ -4,7 +4,8 @@ __pycache__/
 *.pyo
 *.spec
 BambuDirectMonitor-config.json
-dist/BambuDirectMonitor-config.json
+BambuDirectMonitor-config.json.bak
+BambuDirectMonitor-config.json.*.tmp
 dist/webview-profile/
 releases/
 .venv/
