@@ -31,8 +31,12 @@ ETA shows both remaining duration and the calculated local finish clock time.
 Total shows the locally stored cumulative print-hours counter.
 If the app reconnects to a running print, it estimates and adds uncounted time
 for that current job from progress and remaining time.
-Use Settings > Total print hours to set the starting value from your printer.
-Use Settings > Enable read-only phone dashboard to view status from a phone.
+Use Settings > Appearance > Total print hours to set the starting value.
+Use Settings > Connection > Auto-refresh connection to recover from stalled
+updates. If its latest status request goes unanswered for at least 10 seconds,
+the monitor reconnects after 60 seconds of silence in LAN mode or 5 minutes in
+Cloud mode.
+Use Settings > Dashboard to enable the read-only phone dashboard.
 The default dashboard URL is http://<windows-pc-ip>:8765 and JSON is available
 at /api/status.
 

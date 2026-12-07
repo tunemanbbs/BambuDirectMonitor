@@ -58,11 +58,16 @@ the counter survives closing or restarting the app. When the app reconnects to a
 running job, it estimates the current job's elapsed time from progress and
 remaining time, then adds any uncounted time for that job.
 
-To seed the counter from a printer's existing lifetime print time, open Settings
-and edit **Total print hours**.
+To seed the counter from a printer's existing lifetime print time, open the
+**Appearance** tab in Settings and edit **Total print hours**.
 
-To view the monitor from a phone on the same network, enable **Read-only phone
-dashboard** in Settings and open:
+To recover from stalled updates, turn on **Auto-refresh connection** on the
+**Connection** tab. The monitor reconnects after 60 seconds without updates in
+LAN mode or 5 minutes in Cloud mode if its latest status request has gone
+unanswered for at least 10 seconds.
+
+To view the monitor from a phone on the same network, enable the read-only phone
+dashboard on the **Dashboard** tab in Settings and open:
 
 ```text
 http://<windows-pc-ip>:8765

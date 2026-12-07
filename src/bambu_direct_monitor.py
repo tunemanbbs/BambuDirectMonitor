@@ -26,6 +26,10 @@ PORT = 8883
 USERNAME = "bblp"
 PUSHALL_SECONDS = 30
 CLOUD_PUSHALL_SECONDS = 300
+LAN_STALE_STATUS_SECONDS = 60
+STATUS_REPLY_TIMEOUT_SECONDS = 10
+CONNECTION_RETRY_SECONDS = 5
+CLOUD_CONNECTION_RETRY_SECONDS = 30
 COUNTED_PRINT_STATES = {"RUNNING"}
 PRINT_TIMER_SAVE_SECONDS = 60
 
@@ -48,6 +52,7 @@ DEFAULT_CONFIG = {
     "access_code": "",
     "cloud_user_id": "",
     "cloud_token": "",
+    "auto_refresh_enabled": False,
     "always_on_top": True,
     "frameless": False,
     "window_width": 260,
@@ -518,16 +523,18 @@ def make_client(client_id):
 class BambuConnection(threading.Thread):
     def __init__(self, cfg, events, stop_event):
         super().__init__(daemon=True)
-        self.cfg = cfg
+        self.cfg = cfg.copy()
         self.events = events
         self.stop_event = stop_event
         self.client = None
         self.connected = False
         self.last_pushall = 0
+        self.last_status = 0
         self.sequence_id = 1
 
     def emit(self, kind, payload):
-        self.events.put((kind, payload))
+        if not self.stop_event.is_set():
+            self.events.put((kind, payload))
 
     def request_topic(self):
         return f"device/{self.cfg['serial']}/request"
@@ -551,7 +558,7 @@ class BambuConnection(threading.Thread):
         }
         self.sequence_id += 1
         self.publish_json(payload)
-        self.last_pushall = time.time()
+        self.last_pushall = time.monotonic()
 
     def set_chamber_light(self, on):
         for node in ("chamber_light", "chamber_light2"):
@@ -573,6 +580,7 @@ class BambuConnection(threading.Thread):
     def on_connect(self, client, userdata, flags, rc, *extra):
         self.connected = rc == 0
         if rc == 0:
+            self.last_status = time.monotonic()
             self.emit("connection", "Connected")
             client.subscribe(self.report_topic(), qos=0)
             self.emit("log", f"Subscribed to {self.report_topic()}")
@@ -581,17 +589,21 @@ class BambuConnection(threading.Thread):
             self.emit("connection", f"MQTT auth failed: rc={rc}")
 
     def on_disconnect(self, client, userdata, rc, *extra):
-        self.connected = False
-        if not self.stop_event.is_set():
+        if self.connected:
             self.emit("connection", f"Disconnected: rc={rc}")
+        self.connected = False
 
     def on_message(self, client, userdata, msg):
         try:
             data = json.loads(msg.payload.decode("utf-8", errors="replace"))
         except Exception:
             return
-        print_obj = data.get("print")
-        if isinstance(print_obj, dict):
+        print_obj = data.get("print") if isinstance(data, dict) else None
+        if (
+            isinstance(print_obj, dict)
+            and print_obj.keys() - {"command", "sequence_id", "result", "reason", "msg"}
+        ):
+            self.last_status = time.monotonic()
             self.emit("status", print_obj)
 
     def run(self):
@@ -604,6 +616,10 @@ class BambuConnection(threading.Thread):
             self.emit("connection", "Missing printer settings")
             return
 
+        interval = CLOUD_PUSHALL_SECONDS if mode == "cloud" else PUSHALL_SECONDS
+        stale_after = CLOUD_PUSHALL_SECONDS if mode == "cloud" else LAN_STALE_STATUS_SECONDS
+        retry_seconds = CLOUD_CONNECTION_RETRY_SECONDS if mode == "cloud" else CONNECTION_RETRY_SECONDS
+        auto_refresh = self.cfg.get("auto_refresh_enabled", False)
         while not self.stop_event.is_set():
             try:
                 client_id = f"bambu_direct_{uuid.uuid4().hex[:10]}"
@@ -622,20 +638,33 @@ class BambuConnection(threading.Thread):
                 self.client.connect(broker, PORT, keepalive=30 if mode == "cloud" else 60)
 
                 while not self.stop_event.is_set():
-                    self.client.loop(timeout=1.0)
-                    interval = CLOUD_PUSHALL_SECONDS if mode == "cloud" else PUSHALL_SECONDS
-                    if self.connected and time.time() - self.last_pushall >= interval:
+                    rc = self.client.loop(timeout=1.0)
+                    if self.stop_event.is_set() or rc not in (mqtt.MQTT_ERR_SUCCESS, mqtt.MQTT_ERR_AGAIN):
+                        break
+                    if not self.connected:
+                        continue
+
+                    now = time.monotonic()
+                    since_request = now - self.last_pushall
+                    if since_request >= interval:
                         self.request_pushall()
+                    elif (
+                        auto_refresh
+                        and now - self.last_status >= stale_after
+                        and since_request >= STATUS_REPLY_TIMEOUT_SECONDS
+                    ):
+                        self.emit("connection", "Refreshing connection")
+                        break
             except Exception as exc:
-                self.connected = False
                 self.emit("connection", f"Connection error: {exc}")
-                time.sleep(5)
             finally:
+                self.connected = False
                 try:
                     if self.client:
                         self.client.disconnect()
                 except Exception:
                     pass
+            self.stop_event.wait(retry_seconds)
 
 
 def choose_device(parent, devices):
@@ -685,10 +714,9 @@ class SettingsDialog(tk.Toplevel):
     def __init__(self, master, cfg):
         super().__init__(master)
         self.title("Bambu Printer Settings")
-        self.resizable(False, False)
         self.result = None
         self.transient(master)
-        self.grab_set()
+        self.fields = {}
 
         self.vars = {
             "mode": tk.StringVar(value=cfg.get("mode", "cloud")),
@@ -699,6 +727,7 @@ class SettingsDialog(tk.Toplevel):
             "access_code": tk.StringVar(value=cfg.get("access_code", "")),
             "cloud_user_id": tk.StringVar(value=cfg.get("cloud_user_id", "")),
             "cloud_token": tk.StringVar(value=cfg.get("cloud_token", "")),
+            "auto_refresh_enabled": tk.BooleanVar(value=bool(cfg.get("auto_refresh_enabled", False))),
             "total_print_hours": tk.StringVar(
                 value=f"{as_float(cfg.get('total_print_seconds'), 0.0) / 3600.0:.2f}"
             ),
@@ -714,99 +743,183 @@ class SettingsDialog(tk.Toplevel):
             "always_on_top": tk.BooleanVar(value=bool(cfg.get("always_on_top", True))),
         }
 
-        body = ttk.Frame(self, padding=16)
-        body.grid(row=0, column=0, sticky="nsew")
+        self.columnconfigure(0, weight=1)
+        self.rowconfigure(0, weight=1)
+        self.tabs = ttk.Notebook(self)
+        self.tabs.grid(row=0, column=0, sticky="nsew", padx=12, pady=(12, 0))
+        self.tabs.enable_traversal()
+        self.connection_tab, connection = self.add_tab("Connection")
+        self.appearance_tab, appearance = self.add_tab("Appearance")
+        self.dashboard_tab, dashboard = self.add_tab("Dashboard")
 
-        ttk.Label(body, text="Connection").grid(row=0, column=0, sticky="w", pady=5)
-        mode = ttk.Combobox(body, textvariable=self.vars["mode"], values=("cloud", "lan"), width=33, state="readonly")
-        mode.grid(row=0, column=1, sticky="ew", pady=5, padx=(12, 0))
+        ttk.Label(connection, text="Connection mode").grid(row=0, column=0, sticky="w", pady=4)
+        mode = ttk.Combobox(connection, textvariable=self.vars["mode"], values=("cloud", "lan"), width=1, state="readonly")
+        mode.grid(row=0, column=1, sticky="ew", pady=4, padx=(12, 0))
 
-        ttk.Label(body, text="Region").grid(row=1, column=0, sticky="w", pady=5)
-        region = ttk.Combobox(body, textvariable=self.vars["region"], values=("us", "cn"), width=33, state="readonly")
-        region.grid(row=1, column=1, sticky="ew", pady=5, padx=(12, 0))
+        ttk.Label(connection, text="Region").grid(row=1, column=0, sticky="w", pady=4)
+        region = ttk.Combobox(connection, textvariable=self.vars["region"], values=("us", "cn"), width=1, state="readonly")
+        region.grid(row=1, column=1, sticky="ew", pady=4, padx=(12, 0))
 
-        cloud_button = ttk.Button(body, text="Cloud sign in / pick printer", command=self.cloud_setup)
-        cloud_button.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 10))
+        ttk.Checkbutton(
+            connection, text="Auto-refresh connection", variable=self.vars["auto_refresh_enabled"],
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 2))
+        self.add_note(
+            connection, 3,
+            "Reconnects after 60 seconds without updates in LAN mode or 5 minutes in Cloud mode "
+            "if the printer hasn't answered its latest status request."
+        )
 
-        fields = [
+        ttk.Button(connection, text="Cloud sign in / pick printer", command=self.cloud_setup).grid(
+            row=4, column=0, columnspan=2, sticky="ew", pady=(4, 8)
+        )
+        self.add_entries(connection, 5, (
             ("Printer name", "printer_name", False),
             ("Printer IP (LAN only)", "printer_ip", False),
             ("Serial number", "serial", False),
             ("LAN access code", "access_code", True),
             ("Cloud user ID", "cloud_user_id", False),
             ("Cloud token", "cloud_token", True),
-        ]
-        for idx, (label, key, secret) in enumerate(fields):
-            row = idx + 3
-            ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", pady=5)
-            entry = ttk.Entry(body, textvariable=self.vars[key], width=36, show="*" if secret else "")
-            entry.grid(row=row, column=1, sticky="ew", pady=5, padx=(12, 0))
-
-        total_row = len(fields) + 3
-        ttk.Label(body, text="Total print hours").grid(row=total_row, column=0, sticky="w", pady=5)
-        ttk.Entry(body, textvariable=self.vars["total_print_hours"], width=36).grid(
-            row=total_row, column=1, sticky="ew", pady=5, padx=(12, 0)
+        ))
+        self.add_note(
+            connection, 11,
+            "Cloud mode stores an access token from Bambu. For LAN mode, enable LAN mode on the printer."
         )
 
-        web_row = total_row + 1
         ttk.Checkbutton(
-            body,
+            appearance, text="Keep monitor always on top", variable=self.vars["always_on_top"],
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=4)
+        self.add_entries(appearance, 1, (("Total print hours", "total_print_hours", False),))
+
+        ttk.Checkbutton(
+            dashboard,
             text="Enable read-only phone dashboard",
             variable=self.vars["web_enabled"],
-        ).grid(row=web_row, column=0, columnspan=2, sticky="w", pady=(10, 4))
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=4)
+        self.add_entries(dashboard, 1, (("Dashboard port", "web_port", False),))
 
-        port_row = web_row + 1
-        ttk.Label(body, text="Dashboard port").grid(row=port_row, column=0, sticky="w", pady=5)
-        ttk.Entry(body, textvariable=self.vars["web_port"], width=36).grid(
-            row=port_row, column=1, sticky="ew", pady=5, padx=(12, 0)
-        )
-
-        ftp_row = port_row + 1
         ttk.Checkbutton(
-            body,
+            dashboard,
             text="Publish dashboard to website by FTP",
             variable=self.vars["ftp_publish_enabled"],
-        ).grid(row=ftp_row, column=0, columnspan=2, sticky="w", pady=(10, 4))
-
-        ftp_fields = [
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(12, 4))
+        self.add_entries(dashboard, 3, (
             ("FTP host", "ftp_host", False),
             ("FTP username", "ftp_username", False),
             ("FTP password", "ftp_password", True),
             ("FTP directory", "ftp_directory", False),
             ("Public URL", "ftp_public_url", False),
             ("Publish seconds", "ftp_publish_seconds", False),
-        ]
-        for idx, (label, key, secret) in enumerate(ftp_fields):
-            row = ftp_row + 1 + idx
-            ttk.Label(body, text=label).grid(row=row, column=0, sticky="w", pady=5)
-            ttk.Entry(body, textvariable=self.vars[key], width=36, show="*" if secret else "").grid(
-                row=row, column=1, sticky="ew", pady=5, padx=(12, 0)
-            )
+        ))
+        for tab_body in (connection, appearance, dashboard):
+            self.bind_tab_scrolling(tab_body)
 
-        after_ftp_row = ftp_row + len(ftp_fields) + 1
-        ttk.Checkbutton(
-            body,
-            text="Keep monitor always on top",
-            variable=self.vars["always_on_top"],
-        ).grid(row=after_ftp_row, column=0, columnspan=2, sticky="w", pady=(10, 4))
-
-        hint = ttk.Label(
-            body,
-            text="Cloud mode signs in through Bambu's website APIs and stores an access token. LAN mode needs printer LAN mode enabled. Dashboards are read-only.",
-            wraplength=420,
-            foreground="#555555",
-        )
-        hint.grid(row=after_ftp_row + 1, column=0, columnspan=2, sticky="w", pady=(4, 10))
-
-        buttons = ttk.Frame(body)
-        buttons.grid(row=after_ftp_row + 2, column=0, columnspan=2, sticky="e")
+        buttons = ttk.Frame(self)
+        buttons.grid(row=1, column=0, sticky="e", padx=12, pady=12)
         ttk.Button(buttons, text="Cancel", command=self.cancel).pack(side="right", padx=(8, 0))
-        ttk.Button(buttons, text="Save", command=self.save).pack(side="right")
+        ttk.Button(buttons, text="OK", command=self.save).pack(side="right")
 
         self.bind("<Return>", lambda _event: self.save())
         self.bind("<Escape>", lambda _event: self.cancel())
         self.protocol("WM_DELETE_WINDOW", self.cancel)
-        self.after(50, self.focus_first)
+        self.fit_to_screen(master)
+        self.grab_set()
+        self.after_idle(mode.focus_set)
+
+    def fit_to_screen(self, master):
+        left, top, right, bottom = 0, 0, self.winfo_screenwidth(), self.winfo_screenheight()
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            class MonitorInfo(ctypes.Structure):
+                _fields_ = [
+                    ("size", wintypes.DWORD),
+                    ("monitor", wintypes.RECT),
+                    ("work_area", wintypes.RECT),
+                    ("flags", wintypes.DWORD),
+                ]
+
+            monitor_for_window = ctypes.windll.user32.MonitorFromWindow
+            monitor_for_window.argtypes = (wintypes.HWND, wintypes.DWORD)
+            monitor_for_window.restype = wintypes.HMONITOR
+            get_monitor_info = ctypes.windll.user32.GetMonitorInfoW
+            get_monitor_info.argtypes = (wintypes.HMONITOR, ctypes.POINTER(MonitorInfo))
+            monitor = monitor_for_window(master.winfo_id(), 2)  # Nearest monitor if the window is off-screen.
+            info = MonitorInfo(size=ctypes.sizeof(MonitorInfo))
+            if monitor and get_monitor_info(monitor, ctypes.byref(info)):
+                work = info.work_area
+                left, top, right, bottom = work.left, work.top, work.right, work.bottom
+
+        area_width, area_height = right - left, bottom - top
+        width = min(500, area_width - 24)
+        height = min(440, area_height - 64)
+        x = left + (area_width - width) // 2
+        y = top + (area_height - height - 32) // 2
+        self.minsize(min(340, width), min(200, height))
+        self.geometry(f"{width}x{height}+{x}+{y}")
+
+    def add_tab(self, name):
+        tab = ttk.Frame(self.tabs)
+        self.tabs.add(tab, text=name)
+        tab.columnconfigure(0, weight=1)
+        tab.rowconfigure(0, weight=1)
+
+        background = ttk.Style(self).lookup("TFrame", "background") or self.cget("background")
+        canvas = tk.Canvas(tab, width=1, height=1, highlightthickness=0, background=background)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(tab, orient="vertical", command=canvas.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+
+        def update_scrollbar(first, last):
+            scrollbar.set(first, last)
+            if float(first) == 0.0 and float(last) == 1.0:
+                scrollbar.grid_remove()
+            else:
+                scrollbar.grid()
+
+        canvas.configure(yscrollcommand=update_scrollbar)
+        body = ttk.Frame(canvas, padding=12)
+        body.columnconfigure(1, weight=1)
+        window = canvas.create_window(0, 0, window=body, anchor="nw")
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
+        body.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox(window)))
+        return tab, body
+
+    def add_entries(self, parent, start_row, fields):
+        for row, (label, key, secret) in enumerate(fields, start=start_row):
+            ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=4)
+            field = ttk.Entry(parent, textvariable=self.vars[key], width=1, show="*" if secret else "")
+            field.grid(row=row, column=1, sticky="ew", pady=4, padx=(12, 0))
+            self.fields[key] = field
+
+    def add_note(self, parent, row, text):
+        note = ttk.Label(parent, text=text, wraplength=380)
+        note.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(2, 8))
+        parent.bind("<Configure>", lambda event: note.configure(wraplength=max(1, event.width - 24)), add=True)
+
+    def bind_tab_scrolling(self, body):
+        canvas = body.master
+
+        def scroll(event):
+            steps = max(1, abs(event.delta) // 120)
+            canvas.yview_scroll(-steps if event.delta > 0 else steps, "units")
+            return "break"
+
+        def reveal_field(event):
+            field = event.widget
+            top = canvas.canvasy(0)
+            height = canvas.winfo_height()
+            field_top = field.winfo_y()
+            field_bottom = field_top + field.winfo_height()
+            if field_top < top:
+                canvas.yview_moveto(field_top / body.winfo_height())
+            elif field_bottom > top + height:
+                canvas.yview_moveto((field_bottom - height) / body.winfo_height())
+
+        for widget in (canvas, body, *body.winfo_children()):
+            widget.bind("<MouseWheel>", scroll)
+        for field in body.winfo_children():
+            field.bind("<FocusIn>", reveal_field)
 
     def cloud_setup(self):
         region = self.vars["region"].get() or "us"
@@ -850,33 +963,37 @@ class SettingsDialog(tk.Toplevel):
             self.vars["serial"].set((dev.get("dev_id") or "").upper())
             self.vars["cloud_user_id"].set(user_id)
             self.vars["cloud_token"].set(token)
-            messagebox.showinfo("Bambu Cloud", "Cloud setup complete. Click Save to connect.", parent=self)
+            messagebox.showinfo("Bambu Cloud", "Cloud setup complete. Click OK to connect.", parent=self)
         except Exception as exc:
             messagebox.showerror("Bambu Cloud", str(exc), parent=self)
 
-    def focus_first(self):
-        for child in self.winfo_children():
-            child.focus_set()
-            break
+    def show_settings_error(self, tab, field, message, title="Invalid settings"):
+        self.tabs.select(tab)
+        messagebox.showerror(title, message, parent=self)
+        self.fields[field].focus_set()
 
     def save(self):
         mode = self.vars["mode"].get()
         try:
             total_print_hours = max(0.0, float(self.vars["total_print_hours"].get().strip() or "0"))
         except ValueError:
-            messagebox.showerror("Invalid settings", "Total print hours must be a number.", parent=self)
+            self.show_settings_error(self.appearance_tab, "total_print_hours", "Total print hours must be a number.")
             return
         web_port = as_int(self.vars["web_port"].get(), 8765)
         if web_port < 1 or web_port > 65535:
-            messagebox.showerror("Invalid settings", "Dashboard port must be between 1 and 65535.", parent=self)
+            self.show_settings_error(self.dashboard_tab, "web_port", "Dashboard port must be between 1 and 65535.")
             return
         ftp_interval = as_int(self.vars["ftp_publish_seconds"].get(), 10)
         if ftp_interval < 2:
-            messagebox.showerror("Invalid settings", "FTP publish seconds must be 2 or greater.", parent=self)
+            self.show_settings_error(
+                self.dashboard_tab, "ftp_publish_seconds", "FTP publish seconds must be 2 or greater."
+            )
             return
         ftp_enabled = bool(self.vars["ftp_publish_enabled"].get())
         if ftp_enabled and not self.vars["ftp_host"].get().strip():
-            messagebox.showerror("Invalid settings", "FTP host is required when FTP publishing is enabled.", parent=self)
+            self.show_settings_error(
+                self.dashboard_tab, "ftp_host", "FTP host is required when FTP publishing is enabled."
+            )
             return
         cfg = {
             "mode": mode,
@@ -887,6 +1004,7 @@ class SettingsDialog(tk.Toplevel):
             "access_code": self.vars["access_code"].get().strip(),
             "cloud_user_id": self.vars["cloud_user_id"].get().strip(),
             "cloud_token": self.vars["cloud_token"].get().strip(),
+            "auto_refresh_enabled": bool(self.vars["auto_refresh_enabled"].get()),
             "total_print_seconds": total_print_hours * 3600.0,
             "web_enabled": bool(self.vars["web_enabled"].get()),
             "web_port": web_port,
@@ -899,12 +1017,18 @@ class SettingsDialog(tk.Toplevel):
             "ftp_publish_seconds": ftp_interval,
             "always_on_top": bool(self.vars["always_on_top"].get()),
         }
-        if mode == "lan" and (not cfg["printer_ip"] or not cfg["serial"] or not cfg["access_code"]):
-            messagebox.showerror("Missing settings", "LAN mode requires printer IP, serial, and LAN access code.", parent=self)
-            return
-        if mode == "cloud" and (not cfg["serial"] or not cfg["cloud_user_id"] or not cfg["cloud_token"]):
-            messagebox.showerror("Missing settings", "Cloud mode requires Cloud sign in / pick printer.", parent=self)
-            return
+        required = {
+            "lan": ("printer_ip", "serial", "access_code"),
+            "cloud": ("serial", "cloud_user_id", "cloud_token"),
+        }
+        for field in required.get(mode, ()):
+            if not cfg[field]:
+                message = (
+                    "LAN mode requires printer IP, serial, and LAN access code."
+                    if mode == "lan" else "Cloud mode requires Cloud sign in / pick printer."
+                )
+                self.show_settings_error(self.connection_tab, field, message, title="Missing settings")
+                return
         self.result = cfg
         self.destroy()
 
